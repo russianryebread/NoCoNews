@@ -1,5 +1,6 @@
+import { tracing } from 'cloudflare:workers';
 import { Button } from './components/button';
-import { mailConfigured, sendInvitationMail, sendSignInMail } from './mail';
+import { mailConfigured, MailgunSendError, sendInvitationMail, sendSignInMail } from './mail';
 import { cookieValue, InvalidForm, readForm, redirect } from './forms';
 import { page, profileLink } from './html';
 import { Author } from './components/content';
@@ -103,48 +104,129 @@ async function invite(request: Request, env: AppEnv): Promise<Response> {
   return inviteResult('sent');
 }
 
-async function requestLink(request: Request, env: AppEnv, form: URLSearchParams): Promise<Response> {
-  const response = () => page('Check your inbox', '<h1>Check your inbox</h1><p>If your address is eligible, we’ll send a sign-in link.</p>');
-  const { success } = await env.LOGIN_LIMIT.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' });
-  if (!success) return page('Try again later', '<h1>Too many sign-in requests</h1>', 429);
+type SignInLogDetails = {
+  stage?: string;
+  provider?: string;
+  failure_reason?: string;
+  upstream_status?: number;
+  send_duration_ms?: number;
+};
 
-  const challenge = form.get('cf-turnstile-response');
-  if (!env.TURNSTILE_SECRET || !env.TURNSTILE_SITE_KEY || !env.PUBLIC_ORIGIN || !mailConfigured(env)) {
-    return page('Sign-in unavailable', '<h1>Sign-in has not been configured</h1>', 503);
-  }
-  const retry = () => page('Verification required', '<h1>Could not verify your sign-in request</h1><p><a href="/login">Try signing in again</a></p>', 400);
-  if (!challenge || challenge.length > 2048) return retry();
-  const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-    method: 'POST',
-    body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: challenge }),
+function logSignIn(outcome: string, details: SignInLogDetails = {}): void {
+  const failed = outcome === 'mail_failed' || outcome === 'request_failed' || outcome === 'not_configured';
+  const event = {
+    event: outcome === 'mail_failed' ? 'sign_in_email_failed' : 'sign_in_request',
+    operation: 'sign_in',
+    outcome,
+    ...details,
+  };
+  const span = tracing.getActiveSpan();
+  span?.setAttributes({
+    'auth.sign_in.outcome': outcome,
+    'auth.sign_in.stage': details.stage,
+    'auth.sign_in.mail_provider': details.provider,
+    'auth.sign_in.failure_reason': details.failure_reason,
+    'auth.sign_in.upstream_status': details.upstream_status,
+    'auth.sign_in.send_duration_ms': details.send_duration_ms,
   });
-  const result = await verification.json<{ success?: boolean; hostname?: string }>();
-  if (!result.success || result.hostname !== new URL(env.PUBLIC_ORIGIN).hostname) return retry();
-
-  const email = form.get('email')?.trim().toLowerCase() ?? '';
-  if (!await allowed(env, email)) return response();
-
-  const now = Math.floor(Date.now() / 1000);
-  const quota = await env.DB.prepare(`INSERT INTO login_quotas(email, last_request, day, sent)
-    VALUES (?, ?, ?, 1) ON CONFLICT(email) DO UPDATE
-    SET last_request = excluded.last_request, day = excluded.day,
-      sent = CASE WHEN day = excluded.day THEN sent + 1 ELSE 1 END
-    WHERE last_request <= excluded.last_request - 60 AND (day <> excluded.day OR sent < 5)`)
-    .bind(email, now, Math.floor(now / 86400)).run();
-  if (!quota.meta.changes) return response();
-
-  const raw = token();
-  const hashed = await digest(raw);
-  await env.DB.prepare('INSERT INTO login_challenges VALUES (?, ?, ?)').bind(hashed, email, now + 900).run();
-  const link = new URL('/auth/confirm', env.PUBLIC_ORIGIN);
-  link.searchParams.set('token', raw);
-  try {
-    await sendSignInMail(env, email, link);
-  } catch {
-    await env.DB.prepare('DELETE FROM login_challenges WHERE digest = ?').bind(hashed).run();
-    console.error({ event: 'sign_in_email_failed' });
+  if (failed) {
+    span?.setStatus({ code: 'error' });
+    console.error(event);
+  } else {
+    console.info(event);
   }
-  return response();
+}
+
+const turnstileErrorCodes = new Set([
+  'missing-input-secret', 'invalid-input-secret', 'missing-input-response', 'invalid-input-response',
+  'bad-request', 'timeout-or-duplicate', 'internal-error',
+]);
+
+async function requestLink(request: Request, env: AppEnv): Promise<Response> {
+  const response = () => page('Check your inbox', '<h1>Check your inbox</h1><p>If your address is eligible, we’ll send a sign-in link.</p>');
+  const retry = () => page('Verification required', '<h1>Could not verify your sign-in request</h1><p><a href="/login">Try signing in again</a></p>', 400);
+  const finish = (outcome: string, result = response(), details: SignInLogDetails = {}) => {
+    logSignIn(outcome, { stage, ...details });
+    return result;
+  };
+
+  let stage = 'form';
+  try {
+    const form = await readForm(request);
+    stage = 'ip_rate_limit';
+    const { success } = await env.LOGIN_LIMIT.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' });
+    if (!success) return finish('ip_rate_limited', page('Try again later', '<h1>Too many sign-in requests</h1>', 429));
+
+    stage = 'configuration';
+    if (!env.TURNSTILE_SECRET || !env.TURNSTILE_SITE_KEY || !env.PUBLIC_ORIGIN || !mailConfigured(env)) {
+      return finish('not_configured', page('Sign-in unavailable', '<h1>Sign-in has not been configured</h1>', 503));
+    }
+
+    stage = 'turnstile';
+    const challenge = form.get('cf-turnstile-response');
+    if (!challenge || challenge.length > 2048) return finish('turnstile_token_invalid', retry());
+    const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: challenge }),
+    });
+    const result = await verification.json<{ success?: boolean; hostname?: string; 'error-codes'?: string[] }>();
+    if (!result.success) {
+      const codes = result['error-codes'];
+      const reason = Array.isArray(codes) ? codes.find(code => turnstileErrorCodes.has(code)) : undefined;
+      return finish('turnstile_rejected', retry(), { failure_reason: reason, upstream_status: verification.status });
+    }
+    if (result.hostname !== new URL(env.PUBLIC_ORIGIN).hostname) return finish('turnstile_hostname_mismatch', retry());
+
+    stage = 'eligibility';
+    const email = form.get('email')?.trim().toLowerCase() ?? '';
+    if (!await allowed(env, email)) return finish('email_ineligible');
+
+    stage = 'email_rate_limit';
+    const now = Math.floor(Date.now() / 1000);
+    const quota = await env.DB.prepare(`INSERT INTO login_quotas(email, last_request, day, sent)
+      VALUES (?, ?, ?, 1) ON CONFLICT(email) DO UPDATE
+      SET last_request = excluded.last_request, day = excluded.day,
+        sent = CASE WHEN day = excluded.day THEN sent + 1 ELSE 1 END
+      WHERE last_request <= excluded.last_request - 60 AND (day <> excluded.day OR sent < 5)`)
+      .bind(email, now, Math.floor(now / 86400)).run();
+    if (!quota.meta.changes) return finish('email_rate_limited');
+
+    stage = 'create_challenge';
+    const raw = token();
+    const hashed = await digest(raw);
+    await env.DB.prepare('INSERT INTO login_challenges VALUES (?, ?, ?)').bind(hashed, email, now + 900).run();
+    const link = new URL('/auth/confirm', env.PUBLIC_ORIGIN);
+    link.searchParams.set('token', raw);
+
+    stage = 'send_email';
+    const started = performance.now();
+    try {
+      await sendSignInMail(env, email, link);
+    } catch (error) {
+      const sendDurationMs = Math.round(performance.now() - started);
+      const status = error instanceof MailgunSendError ? error.status : undefined;
+      let reason = 'send_error';
+      if (status !== undefined) reason = 'http_error';
+      else if (error instanceof DOMException && error.name === 'TimeoutError') reason = 'timeout';
+      logSignIn('mail_failed', {
+        stage,
+        provider: env.MAIL_PROVIDER,
+        failure_reason: reason,
+        upstream_status: status,
+        send_duration_ms: sendDurationMs,
+      });
+      stage = 'delete_challenge';
+      await env.DB.prepare('DELETE FROM login_challenges WHERE digest = ?').bind(hashed).run();
+      return response();
+    }
+    return finish('mail_accepted', response(), {
+      provider: env.MAIL_PROVIDER,
+      send_duration_ms: Math.round(performance.now() - started),
+    });
+  } catch (error) {
+    logSignIn(error instanceof InvalidForm ? 'invalid_form' : 'request_failed', { stage });
+    throw error;
+  }
 }
 
 async function confirm(env: AppEnv, request: Request, form: URLSearchParams): Promise<Response> {
@@ -265,7 +347,7 @@ export async function auth(request: Request, env: AppEnv, url: URL): Promise<Res
   }
   if (request.method !== 'POST') return;
   if (url.pathname === '/account/invite') return invite(request, env);
-  if (url.pathname === '/auth/request') return requestLink(request, env, await readForm(request));
+  if (url.pathname === '/auth/request') return requestLink(request, env);
   if (url.pathname === '/auth/confirm') return confirm(env, request, await readForm(request));
   if (url.pathname === '/auth/logout') {
     await readForm(request);

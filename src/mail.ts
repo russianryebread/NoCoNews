@@ -3,6 +3,12 @@ export type MailEnv = Pick<Env, 'MAIL_FROM' | 'MAIL_PROVIDER' | 'MAILGUN_DOMAIN'
   MAILGUN_API_KEY?: string;
 };
 
+export class MailgunSendError extends Error {
+  constructor(readonly status: number) {
+    super(`Mailgun send failed (${status})`);
+  }
+}
+
 export function mailConfigured(env: MailEnv): boolean {
   if (!env.MAIL_FROM) return false;
   if (env.MAIL_PROVIDER === 'mailgun') {
@@ -41,9 +47,10 @@ async function sendMail(env: MailEnv, to: string, subject: string, text: string)
     method: 'POST',
     headers: { Authorization: `Basic ${btoa(`api:${env.MAILGUN_API_KEY}`)}` },
     body,
-    redirect: 'error',
+    // Keep Mailgun credentials on the configured API host. Workers rejects redirect: 'error'.
+    redirect: 'manual',
     signal: AbortSignal.timeout(8000),
   });
   await response.body?.cancel();
-  if (!response.ok) throw new Error(`Mailgun send failed (${response.status})`);
+  if (!response.ok) throw new MailgunSendError(response.status);
 }
