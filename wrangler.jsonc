@@ -12,13 +12,16 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "noconews-local",
-      "database_id": "00000000-0000-0000-0000-000000000001"
+      "database_name": "noconews-staging",
+      "database_id": "402400b6-aa43-420a-aa03-8d814f5a6004"
     }
   ],
   "observability": {
     "enabled": true,
     "redact_query_string": true,
+    "issues": {
+      "enabled": true
+    },
     "logs": {
       "enabled": true,
       "head_sampling_rate": 1,
@@ -29,22 +32,9 @@
       "head_sampling_rate": 0.1
     }
   },
-  "vars": {
-    "PUBLIC_ORIGIN": "",
-    "MAIL_FROM": "",
-    "LOGIN_RECIPIENTS": "",
-    "ADMIN_EMAIL": "",
-    "TURNSTILE_SITE_KEY": "",
-    "SITE_NAME": "NoCoNews",
-    "MAIL_PROVIDER": "cloudflare",
-    "MAILGUN_DOMAIN": "",
-    "MAILGUN_REGION": "us"
-  },
-  "send_email": [
-    {
-      "name": "EMAIL"
-    }
-  ],
+  // Runtime variables and secrets are configured on the Worker in Cloudflare.
+  "keep_vars": true,
+  "preview_urls": false,
   "ratelimits": [
     {
       "name": "LOGIN_LIMIT",

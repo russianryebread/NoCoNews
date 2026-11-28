@@ -5,9 +5,9 @@
   },
   "name": "noconews",
   "scripts": {
-    "dev": "wrangler dev",
-    "check": "wrangler types --strict-vars false && tsc",
-    "db:local": "wrangler d1 migrations apply DB --local"
+    "dev": "wrangler dev --config wrangler.local.jsonc",
+    "check": "wrangler types --config wrangler.local.jsonc --strict-vars false && tsc",
+    "db:local": "wrangler d1 migrations apply DB --local --config wrangler.local.jsonc"
   },
   "dependencies": {
     "hono": "4.13.19",

@@ -11,21 +11,20 @@ npm run db:local
 npm run dev
 ```
 
-The default config uses a local D1 placeholder. Public pages load on an empty database. Sign-in requires the staging settings below. Wrangler simulates email in local mode.
+The npm commands use `wrangler.local.jsonc` and a local D1 database. Public pages load on an empty database. Wrangler simulates email in local mode.
 
-## Prepare a staging deployment
+## Deploy NoCoNews
 
-1. Sign in with `npx wrangler login` and check the selected Cloudflare account with `npx wrangler whoami`.
-2. Create a dedicated D1 database with `npx wrangler d1 create noconews-staging`. Copy `wrangler.jsonc` to the ignored file `wrangler.staging.jsonc`. Set the Worker name to `noconews-staging` and replace the local database name and ID with the staging values.
-3. Enable Cloudflare Email Routing for the sender domain. Verify every tester's destination address in that Cloudflare account, including the initial administrator. Set `MAIL_FROM` to an address on the sender domain, `LOGIN_RECIPIENTS` to the comma-separated verified addresses, and `ADMIN_EMAIL` to one of those addresses. Set `send_email[0].allowed_destination_addresses` to the same addresses as an array. Keep the staging config local.
-4. Set `PUBLIC_ORIGIN` to the exact HTTPS origin for the staging Worker. Set `SITE_NAME` to the community's display name. Create a Turnstile widget for the staging hostname and put its public key in `TURNSTILE_SITE_KEY`.
+Workers Builds runs `npx wrangler deploy` from the repository root. The deployment config in `wrangler.jsonc` targets the `noconews` Worker and binds the existing `noconews-staging` D1 database.
 
-Before deploying, validate the bundle and apply migrations to the dedicated staging database. Set the Turnstile secret through Wrangler's interactive prompt. The first deployment can include the secret by creating a temporary file outside the repository containing the single `TURNSTILE_SECRET` key, then passing it with `--secrets-file` and deleting the temporary file afterward. For subsequent changes, use `wrangler secret put TURNSTILE_SECRET --config wrangler.staging.jsonc`.
+Set runtime variables on the Cloudflare Worker. `keep_vars` preserves them on deploy. Set `PUBLIC_ORIGIN` to the site's exact HTTPS origin, `SITE_NAME` to the community's display name, `LOGIN_RECIPIENTS` to the comma-separated list of approved addresses, and `ADMIN_EMAIL` to the initial administrator's address. Set `TURNSTILE_SITE_KEY` to the public key for a widget authorized on that hostname, and store `TURNSTILE_SECRET` as a Worker secret using `npx wrangler secret put TURNSTILE_SECRET`.
+
+Run the type check and validate the deployment bundle locally. Apply pending D1 migrations before deploying code that requires them.
 
 ```sh
-npx wrangler deploy --config wrangler.staging.jsonc --dry-run
-npx wrangler d1 migrations apply DB --remote --config wrangler.staging.jsonc
-npx wrangler deploy --config wrangler.staging.jsonc --secrets-file /absolute/path/to/staging-secrets.json
+npm run check
+npx wrangler deploy --dry-run
+npx wrangler d1 migrations apply DB --remote
 ```
 
 ## Staging acceptance
@@ -41,7 +40,7 @@ npx wrangler deploy --config wrangler.staging.jsonc --secrets-file /absolute/pat
 Workers and D1 still run on Cloudflare. With Mailgun enabled, the Worker sends sign-in emails through Mailgun.
 
 1. Verify a custom sending domain in Mailgun. Mailgun sandbox domains require authorized recipients.
-2. Set `MAIL_PROVIDER` to `mailgun`, `MAILGUN_DOMAIN` to the verified Mailgun domain, `MAILGUN_REGION` to `us` or `eu`, and `MAIL_FROM` to the Mailgun sender address. Remove the Cloudflare `send_email` binding from the Mailgun deployment config if it is no longer used.
-3. Store a Mailgun domain sending key using `npx wrangler secret put MAILGUN_API_KEY --config wrangler.staging.jsonc`.
+2. In the Worker settings, set `MAIL_PROVIDER` to `mailgun`, `MAILGUN_DOMAIN` to the verified Mailgun domain, `MAILGUN_REGION` to `us` or `eu`, and `MAIL_FROM` to the Mailgun sender address.
+3. Store a Mailgun domain sending key using `npx wrangler secret put MAILGUN_API_KEY`.
 4. With Mailgun, active members who have chosen a username can invite up to five addresses per rolling 24 hours from Account. The site emails the recipient a link to the sign-in page, where they can request their own account setup link. Invited addresses need no Cloudflare verification. Turnstile and sign-in rate limits still apply.
 5. Redeploy and request a sign-in link. Confirm inbox delivery before changing production.
