@@ -301,6 +301,7 @@ async function invitations(db: D1Database, member: Member, url: URL): Promise<Re
   return page('Invitations', (<>
     <h1>Moderation</h1>{moderationNav()}
     <h2>Invitations</h2>
+    {member.role === 'admin' && <p><a href="/admin/invite-requests">Review invite requests</a></p>}
     <nav aria-label="Invitation status">{(['all', 'pending', 'accepted', 'revoked'] as const).map(filter =>
       <a href={`/moderation/invitations?status=${filter}`} aria-current={filter === status ? 'page' : undefined}>
         {filter[0].toUpperCase() + filter.slice(1)}

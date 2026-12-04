@@ -23,9 +23,22 @@ export function sendSignInMail(env: MailEnv, to: string, link: URL): Promise<voi
     `Open this link within 15 minutes to sign in:\n${link.href}`);
 }
 
-export function sendInvitationMail(env: MailEnv, to: string, siteName: string, inviter: string, link: URL): Promise<void> {
-  return sendMail(env, to, `You're invited to ${siteName}`,
-    `${inviter} invited you to join ${siteName}.\n\nOpen ${link.href} and enter this email address. We'll send you a sign-in link. After you confirm, choose a username to finish setting up your account.`);
+// Both invitation flows reserve email_attempt_at before calling this function.
+export async function deliverInvitation(env: MailEnv & Pick<Env, 'DB' | 'SITE_NAME' | 'PUBLIC_ORIGIN'>,
+  to: string, introduction: string): Promise<boolean> {
+  const link = new URL('/login', env.PUBLIC_ORIGIN);
+  try {
+    await sendMail(env, to, `You're invited to ${env.SITE_NAME}`,
+      `${introduction}\n\nOpen ${link.href} and enter this email address. We'll send you a sign-in link. After you confirm, choose a username to finish setting up your account.`);
+  } catch (error) {
+    console.error({
+      event: 'invitation_email_failed',
+      upstream_status: error instanceof MailgunSendError ? error.status : undefined,
+    });
+    return false;
+  }
+  await env.DB.prepare('UPDATE member_invites SET email_sent_at = unixepoch() WHERE email = ?').bind(to).run();
+  return true;
 }
 
 async function sendMail(env: MailEnv, to: string, subject: string, text: string): Promise<void> {

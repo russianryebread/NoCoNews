@@ -1,10 +1,11 @@
 import { tracing } from 'cloudflare:workers';
 import { Button } from './components/button';
-import { mailConfigured, MailgunSendError, sendInvitationMail, sendSignInMail } from './mail';
+import { deliverInvitation, mailConfigured, MailgunSendError, sendSignInMail } from './mail';
 import { cookieValue, InvalidForm, readForm, redirect } from './forms';
 import { page, profileLink } from './html';
 import { Author } from './components/content';
 import { StackForm } from './components/form';
+import { Turnstile, turnstilePage, verifyTurnstile } from './turnstile';
 
 const sessionCookie = '__Host-session';
 const confirmCookie = '__Host-confirm';
@@ -36,11 +37,11 @@ export async function currentMember(request: Request, db: D1Database): Promise<M
     .bind(await digest(session)).first<Member>();
 }
 
-function validEmail(email: string): boolean {
+export function validEmail(email: string): boolean {
   return email.length <= 254 && /^[^\s@<>,;:"()\[\]\\]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email);
 }
 
-function configuredRecipient(env: AppEnv, email: string): boolean {
+export function configuredRecipient(env: AppEnv, email: string): boolean {
   return env.LOGIN_RECIPIENTS.split(',').some(recipient => recipient.trim().toLowerCase() === email);
 }
 
@@ -80,7 +81,8 @@ async function invite(request: Request, env: AppEnv): Promise<Response> {
     SELECT ?, u.id, unixepoch() FROM users u
     WHERE u.id = ? AND u.state = 'active' AND u.username IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM users WHERE email = ?)
-      AND ((SELECT count(*) FROM member_invites WHERE inviter_id = u.id AND created_at > unixepoch() - 86400) < 5
+      AND ((SELECT count(*) FROM member_invites WHERE inviter_id = u.id AND request_id IS NULL
+        AND created_at > unixepoch() - 86400) < 5
         OR EXISTS (SELECT 1 FROM member_invites WHERE email = ? AND inviter_id = u.id))
     ON CONFLICT(email) DO UPDATE SET email_attempt_at = excluded.email_attempt_at
     WHERE inviter_id = excluded.inviter_id AND revoked_at IS NULL AND email_sent_at IS NULL
@@ -93,15 +95,8 @@ async function invite(request: Request, env: AppEnv): Promise<Response> {
     return inviteResult(sent ? 'already' : 'unavailable');
   }
 
-  try {
-    await sendInvitationMail(env, email, env.SITE_NAME, member.username, new URL('/login', env.PUBLIC_ORIGIN));
-  } catch {
-    console.error({ event: 'invitation_email_failed' });
-    return inviteResult('failed');
-  }
-  await env.DB.prepare('UPDATE member_invites SET email_sent_at = unixepoch() WHERE email = ? AND inviter_id = ?')
-    .bind(email, member.id).run();
-  return inviteResult('sent');
+  const sent = await deliverInvitation(env, email, `${member.username} invited you to join ${env.SITE_NAME}.`);
+  return inviteResult(sent ? 'sent' : 'failed');
 }
 
 type SignInLogDetails = {
@@ -165,17 +160,14 @@ async function requestLink(request: Request, env: AppEnv): Promise<Response> {
     stage = 'turnstile';
     const challenge = form.get('cf-turnstile-response');
     if (!challenge || challenge.length > 2048) return finish('turnstile_token_invalid', retry());
-    const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST',
-      body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: challenge }),
-    });
-    const result = await verification.json<{ success?: boolean; hostname?: string; 'error-codes'?: string[] }>();
+    const { result, status } = await verifyTurnstile(env.TURNSTILE_SECRET, challenge);
     if (!result.success) {
       const codes = result['error-codes'];
       const reason = Array.isArray(codes) ? codes.find(code => turnstileErrorCodes.has(code)) : undefined;
-      return finish('turnstile_rejected', retry(), { failure_reason: reason, upstream_status: verification.status });
+      return finish('turnstile_rejected', retry(), { failure_reason: reason, upstream_status: status });
     }
     if (result.hostname !== new URL(env.PUBLIC_ORIGIN).hostname) return finish('turnstile_hostname_mismatch', retry());
+    if (result.action && result.action !== 'sign_in') return finish('turnstile_action_mismatch', retry());
 
     stage = 'eligibility';
     const email = form.get('email')?.trim().toLowerCase() ?? '';
@@ -272,7 +264,7 @@ export async function auth(request: Request, env: AppEnv, url: URL): Promise<Res
   if (request.method === 'GET') {
     if (url.pathname === '/login') {
       if (!env.TURNSTILE_SITE_KEY) return page('Sign in', '<h1>Sign in</h1><p>Sign-in is not configured yet.</p>', 503);
-      const response = page('Sign in', (<>
+      return turnstilePage('Sign in', (
         <section class="auth-panel" aria-labelledby="sign-in-title">
           <h1 id="sign-in-title">Sign in</h1>
           <p>Use the email address on your invitation.</p>
@@ -280,16 +272,12 @@ export async function auth(request: Request, env: AppEnv, url: URL): Promise<Res
             <label for="sign-in-email">Email address
               <input id="sign-in-email" type="email" name="email" autocomplete="email" maxlength={254} required />
             </label>
-            <div class="cf-turnstile" data-size="flexible" data-theme="auto" data-sitekey={env.TURNSTILE_SITE_KEY} />
+            <Turnstile siteKey={env.TURNSTILE_SITE_KEY} action="sign_in" />
             <Button tone="primary">Send sign-in link</Button>
           </StackForm>
+          {env.MAIL_PROVIDER === 'mailgun' && <p class="auth-alt">New here? <a href="/request-invite">Request an invite</a></p>}
         </section>
-        <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer />
-      </>).toString());
-      response.headers.set('Content-Security-Policy', response.headers.get('Content-Security-Policy')?.replace(
-        "script-src 'self'", "script-src 'self' https://challenges.cloudflare.com") +
-        "; frame-src https://challenges.cloudflare.com");
-      return response;
+      ).toString());
     }
     if (url.pathname === '/auth/confirm') {
       const raw = url.searchParams.get('token') ?? '';
@@ -327,6 +315,7 @@ export async function auth(request: Request, env: AppEnv, url: URL): Promise<Res
               <h2 id="account-admin-title">{member.role === 'admin' ? 'Administration' : 'Moderation'}</h2>
               <ul class="account-links">
                 <li><a href="/moderation">Moderation workspace</a></li>
+                {member.role === 'admin' && <li><a href="/admin/invite-requests">Invite requests</a></li>}
                 {member.role === 'admin' && <li><a href="/admin/appearance">Appearance</a></li>}
               </ul>
             </section>}

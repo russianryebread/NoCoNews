@@ -32,7 +32,17 @@
       "head_sampling_rate": 0.1
     }
   },
-  // Runtime variables and secrets are configured on the Worker in Cloudflare.
+  "vars": {
+    "MAIL_PROVIDER": "cloudflare",
+    "MAIL_FROM": "noconews@send.farmsoftstudios.com"
+  },
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": ["noconews@send.farmsoftstudios.com"]
+    }
+  ],
+  // Preserve other runtime variables set on the Worker in Cloudflare.
   "keep_vars": true,
   "preview_urls": false,
   "ratelimits": [

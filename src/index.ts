@@ -4,6 +4,7 @@ import { moderation } from './moderation';
 import { refreshRanking } from './ranking';
 import { participation } from './participation';
 import { auth, currentMember, type AppEnv } from './auth';
+import { inviteRequests } from './invite-requests';
 import { InvalidForm } from './forms';
 import { search } from './search';
 import { brand, page } from './html';
@@ -26,6 +27,8 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
     if (theme) return theme;
     const account = await auth(request, env, url);
     if (account) return account;
+    const requests = await inviteRequests(request, env, url);
+    if (requests) return requests;
     const userProfile = await profile(request, env.DB, pathname);
     if (userProfile) return userProfile;
     const action = await participation(request, env.DB, url);

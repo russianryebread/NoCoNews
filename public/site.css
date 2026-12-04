@@ -132,6 +132,7 @@ summary { color: var(--muted); cursor: pointer; font-size: .8125rem; }
 .auth-panel label { gap: .375rem; font-size: .875rem; font-weight: 600; }
 .auth-panel input[type="email"] { min-height: 2.75rem; font-size: 1rem; }
 .auth-panel .cf-turnstile { width: 100%; min-width: 0; }
+.auth-panel .auth-alt { margin: 1rem 0 0; }
 
 @media (max-width: 380px) {
   body:has(.auth-panel) { padding-inline: .5rem; }
